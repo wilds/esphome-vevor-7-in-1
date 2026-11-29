@@ -5,12 +5,6 @@ from esphome.components import button
 
 from .. import CONF_VEVOR_7IN1_ID, Vevor7in1, vevor_7in1_ns
 
-# Diagnostic buttons, owned by the component.
-#
-# They used to be `platform: template` with a lambda in the YAML: the YAML carries only logs and
-# declarations (owner's rule, the design notes). "Re-apply radio config" calls EXACTLY the same
-# re-arm as the watchdog, so the two can no longer drift apart.
-
 DEPENDENCIES = ["vevor_7in1"]
 
 CONF_TYPE = "type"
@@ -19,7 +13,7 @@ VevorButton = vevor_7in1_ns.class_(
     "VevorButton", button.Button, cg.Parented.template(Vevor7in1)
 )
 
-# Component-side identifier (see VevorButton in vevor_button.h).
+# Diagnostic buttons
 BUTTONS = {
     "dump_pulses": 0,
     "reapply_radio": 1,

@@ -4,22 +4,20 @@
 
 substitutions:
   freq_mhz: "868.35"
-  deviation_khz: "70"
-  symbol_rate: "11111"
-  # 162 kHz, not 100: at 100 kHz one of the two FSK tones falls out of band (deviation is ±70 kHz,
-  # and a quartz drifts by tens of kHz over a few degrees). See design notes, "Configuration traps".
-  bw_khz: "162"
+  deviation_khz: "38"
+  symbol_rate: "11260"
+  bw_khz: "203"
   # INFO in production, DEBUG for a measurement campaign (see the logger block).
   log_level: "INFO"
   # Components come from the public repo; building from this tree needs -s vevor_components components.
-  vevor_components: "github://WizardPC/esphome-vevor-7-in-1@main"
+  vevor_components: "github://wilds/esphome-vevor-7-in-1@main"
 
 esphome:
   name: vevor-7in1
   friendly_name: "Vevor 7-in-1 weather station"   # rename it in Home Assistant, not here
-  comment: "868 MHz receiver for the Vevor 7-in-1 (YT60309) — ESP32-C3 + CC1101"
+  comment: "868 MHz receiver for the Vevor 7-in-1 (YT60321) — ESP32-C3 + CC1101"
   on_boot:
-    priority: -100          # after every setup(), including the radio and the RMT
+    priority: -100          # after every setup(), including the radio
     then:
       - lambda: |-
           ESP_LOGD("v7in1", "V7IN1 BOOT receiver ready, freq=%s MHz dev=%s kHz sr=%s",
@@ -90,31 +88,31 @@ cc1101:
     mode:
       output: true
       pullup: true          # an external 10 kΩ pull-up to 3V3 is fitted as well
-  # No gdo0_pin on purpose: the cc1101 component would take the pin back from the remote_receiver
-  # RMT channel, and nothing would then be captured. No packet_mode either: only the asynchronous
-  # path works on this build.
+  # Hardware Packet Mode (FIFO): CC1101 syncs on 0xCA54 and delivers clean 21-byte frames on GDO0
+  gdo0_pin: GPIO3
+  packet_mode: true
+  packet_length: 21
+  sync_mode: "16/16"
+  sync1: 0xCA
+  sync0: 0x54
+  crc_enable: false
+  whitening: false
   frequency: ${freq_mhz}MHz
   modulation_type: 2-FSK
   symbol_rate: ${symbol_rate}
   fsk_deviation: ${deviation_khz}kHz
   filter_bandwidth: ${bw_khz}kHz
+  foc_bs_cs_gate: false
+  bs_limit: 12.5%
+  bs_pre_kp: 3KP
+  bs_pre_ki: 2KI
+  bs_post_kp: Same
+  bs_post_ki: Same
 
-remote_receiver:
-  id: rf_receiver
-  pin:
-    number: GPIO3          # the CC1101 GDO0 pin — a single data wire
-  filter: 45us             # half a bit period: shorter pulses are noise
-  # Do NOT raise: 2000us and 8000us both let the interferer's 77 ms burst in as ONE capture, which
-  # overflows the C3's RMT buffer and kills the receiver. Measured, with the timeline: design notes.
-  idle: 1100us
-  receive_symbols: 512
-  tolerance: 25%
-
-# Pulses → bits → 21 bytes. The component only hands over already-validated frames.
+# CC1101 Hardware Packet Listener → 21 bytes. The component validates checksum & protocol.
 vevor_7in1:
   id: vevor_rx
-  receiver_id: rf_receiver
-  radio_id: radio          # the component's watchdog re-arms the radio itself (cc1101.reset)
+  radio_id: radio
   # 0 = learn: the first station heard is adopted (the default; works for any installation).
   # Any other value PINS that station and ignores every other ID, which is how a neighbour's
   # station on the same protocol stays out. The value is the decimal ID the "Station ID" sensor
@@ -178,24 +176,15 @@ button:
     type: reapply_radio
     name: "Re-apply radio config"
     entity_category: config
+  - platform: vevor_7in1
+    vevor_7in1_id: vevor_rx
+    type: relearn_station_id
+    name: "Re-learn station ID"
+    entity_category: config
   - platform: restart
     name: "Restart board"
 
 number:
-  # Watchdog settings; the policy lives in the component. Compiled defaults: a re-arm after 3 silent
-  # slots (60 s), a restart after 180 s of silence.
-  - platform: vevor_7in1
-    vevor_7in1_id: vevor_rx
-    type: rearm_after_slots
-    name: "Watchdog silent slots before re-arm"
-    unit_of_measurement: "x20 s"
-    entity_category: config
-  - platform: vevor_7in1
-    vevor_7in1_id: vevor_rx
-    type: max_restart_delay
-    name: "Watchdog max silence before restart"
-    unit_of_measurement: "s"
-    entity_category: config
   - platform: vevor_7in1
     vevor_7in1_id: vevor_rx
     type: station_id
@@ -226,7 +215,7 @@ number:
     min_value: 58
     max_value: 812
     step: 1
-    initial_value: 162
+    initial_value: 203
     optimistic: true
     restore_value: false
     entity_category: config
@@ -239,8 +228,8 @@ number:
     unit_of_measurement: baud
     min_value: 600
     max_value: 500000
-    step: 50
-    initial_value: 11111
+    step: 1
+    initial_value: 11260
     optimistic: true
     restore_value: false
     entity_category: config
@@ -254,7 +243,7 @@ number:
     min_value: 1.5
     max_value: 381
     step: 0.5
-    initial_value: 70
+    initial_value: 38
     optimistic: true
     restore_value: false
     entity_category: config
@@ -341,7 +330,7 @@ sensor:
     accuracy_decimals: 0
     entity_category: diagnostic
   - platform: template
-    name: "RMT captures"
+    name: "Hardware captures"
     id: captures_sensor
     accuracy_decimals: 0
     entity_category: diagnostic

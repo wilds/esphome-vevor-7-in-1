@@ -2,19 +2,15 @@
 #pragma once
 // Vevor 7-in-1 frame extractor from the CC1101 demodulated stream.
 //
-// The packet mode never produced a coherent frame here; the working path is ASYNCHRONOUS. With
-// `packet_mode` absent the `cc1101` component uses async serial mode (PKT_FORMAT = 3), outputs the
-// demodulated signal on GDO0, and `remote_receiver` turns it into pulse durations (bits -> frames).
-//
-// This file holds NO protocol logic: pulses -> bytes live in `vevor_protocol.h` (pure C++, testable
-// off-hardware) with validation (header, checksum, counter). Here: wire the receiver, stitch burst
-// fragments, count, trigger.
+// In Hardware Packet Mode (FIFO), the CC1101 handles preamble and syncword (0xCA54)
+// detection in hardware and outputs complete 21-byte packets via SPI on GDO0 assertion.
+// Vevor7in1 acts as a CC1101Listener to receive decoded packets directly, without
+// requiring async pulse sampling via RMT / remote_receiver.
 //
 // HARD RULE — NEVER INSTRUMENT THE CHIP FROM THIS FIRMWARE
 //
-// A second SPI device on the `cc1101` bus makes the chip mute: 0 RMT captures and 0 frames with it,
-// 5 frames/60 s without it. Removed, not disabled (dev/docs/firmware-design-notes.md) — the chip
-// must stay the only device on its bus.
+// A second SPI device on the `cc1101` bus makes the chip mute: the chip must stay
+// the only device on its bus.
 
 #include <cmath>
 #include <cstdint>
@@ -26,22 +22,13 @@
 #include "esphome/core/component.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
-#include "esphome/core/application.h"
-#include "esphome/core/preferences.h"
-#include "esphome/core/version.h"
+#include "esphome/core/automation.h"
 #include "esphome/components/cc1101/cc1101.h"
-#include "esphome/components/remote_base/remote_base.h"
-#include "esphome/components/remote_receiver/remote_receiver.h"
 
-// The pulses -> frame chain lives next to this file (`vevor_protocol.h`): ESPHome copies the WHOLE
-// component folder into the build and a quoted include first searches the including file's folder,
-// so no `-I` or `esphome: includes:` is needed and the component stays self-contained:
-//
-//   external_components:
-//     - source: github://WizardPC/esphome-vevor-7-in-1@main
-//       components: [vevor_7in1, cc1101]
-//
-// Testable off-hardware: dev/tools/run_tests.sh.
+// The pulses -> frame chain and protocol definition live next to this file (`vevor_protocol.h`):
+// ESPHome copies the WHOLE component folder into the build and a quoted include first searches
+// the including file's folder, so no `-I` or `esphome: includes:` is needed and the component
+// stays self-contained.
 #include "vevor_protocol.h"
 
 namespace esphome {
@@ -49,135 +36,85 @@ namespace vevor_7in1 {
 
 static const char *const TAG = "vevor_7in1";
 
-// Dedup window: the RMT can deliver the same burst twice (the C3 hardware buffer holds 96 symbols
-// and the driver re-splits chunks). Two frames identical BYTE FOR BYTE within 5 s are a duplicate
-// delivery, not a new measurement; beyond 5 s we republish.
+// Dedup window: two frames identical BYTE FOR BYTE within 5 s are a duplicate
+// delivery (e.g. repeated burst from station), not a new measurement; beyond 5 s we republish.
 static const uint32_t DUP_WINDOW_MS = 5000;
 
-// Heartbeat. Without it, "no frame" cannot say whether the chip emits nothing on GDO0 or whether we
-// fail to understand it — two opposite diagnoses.
-static const uint32_t HEARTBEAT_MS = 5000;
-
-class Vevor7in1 : public Component, public remote_base::RemoteReceiverDumperBase {
+class Vevor7in1 : public Component, public cc1101::CC1101Listener {
  public:
-  void set_receiver(remote_receiver::RemoteReceiverComponent *r) { this->receiver_ = r; }
-  // The radio, so the watchdog can re-arm it (a full reset, see the design notes). Declared here,
-  // never driven from the YAML: the policy is code.
+  // The radio, so the component can re-arm it if needed.
   void set_radio(cc1101::CC1101Component *r) { this->radio_ = r; }
 
-  // Reception watchdog settings, changeable from Home Assistant (the `number` entities of the
-  // number/ sub-platform). The component owns them; the YAML only names and bounds them.
-  float get_parameter(uint8_t p) const;
-  void set_parameter(uint8_t p, float value);
-  // Put the station filter back in learning mode: the station's ID changes at every battery change,
-  // so re-learning must never require a reflash.
-  void relearn_station_id();
-  // Initial pin, straight from the YAML (0 = learn). 2 is PARAM_STATION_ID in the .cpp, and the
-  // same identifier the number platform uses — the mapping lives in number/__init__.py.
+  // Initial pin, straight from the YAML (0 = learn). 2 is PARAM_STATION_ID in the mapping.
   void set_station_id(uint16_t id) { this->set_parameter(2, static_cast<float>(id)); }
 
-  // On-demand re-arm (the "Re-apply radio config" button): EXACTLY the same gesture as the
-  // watchdog, so the two cannot drift apart. It also clears the silence counter: a manual re-arm
-  // gives the radio its full delay back.
+  // Put the station filter back in learning mode: the station's ID changes at every battery change,
+  // so re-learning must never require a reflash.
+  void relearn_station_id() {
+    this->station_id_ = 0;
+    this->foreign_id_warned_ = false;
+    ESP_LOGI(TAG, "station filter reset to learning mode");
+  }
+
+  // Diagnostic button: kept for entity compatibility with Home Assistant.
+  void request_raw_dump() {
+    ESP_LOGI(TAG, "raw dump requested (packet mode active)");
+  }
+
+  // On-demand re-arm (the "Re-apply radio config" button)
   void reapply_radio() {
-    this->silent_slots_ = 0;
-    this->rearms_ = 0;
     if (this->radio_ != nullptr) {
       ESP_LOGW(TAG, "radio re-arm requested from Home Assistant");
       this->radio_->reset();
     }
   }
 
+  // Parameter getter/setter for exposed number entities (e.g. station_id)
+  float get_parameter(uint8_t p) const {
+    if (p == 2) return static_cast<float>(this->station_id_);
+    return 0.0f;
+  }
+
+  void set_parameter(uint8_t p, float value) {
+    if (p == 2) {
+      // 0 is legal here and means "learn": a pinned ID is a filter.
+      const float rounded = value < 0.0f ? 0.0f : value + 0.5f;
+      this->station_id_ = static_cast<uint16_t>(rounded > 65535.0f ? 65535.0f : rounded);
+      this->foreign_id_warned_ = false;
+    }
+  }
+
   void setup() override {
-    if (this->receiver_ == nullptr) {
-      ESP_LOGE(TAG, "no remote_receiver attached: the component cannot receive anything");
+    if (this->radio_ == nullptr) {
+      ESP_LOGE(TAG, "no cc1101 radio attached");
       this->mark_failed();
       return;
     }
-#if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 10, 0)
-    this->receiver_->register_dumper(this);
-#endif
-    this->bits_.resize(vevor::MAX_BITS);
-    // Reception watchdog: the policy lives here (see watch_radio_()), never in the YAML.
-    // The 20 s slot is the station's transmission period.
-    this->pref_reboots_ = global_preferences->make_preference<uint32_t>(0x7A1B5747u, true);
-    this->pref_reboots_.load(&this->watchdog_reboots_);
-    this->set_interval("watchdog", 20000, [this]() { this->watch_radio_(); });
-    // The bit period is no longer assumed: it is MEASURED on each burst (estimate_period_x10), so
-    // the decoder is independent of station and board. PERIOD_CANDIDATES is only a fallback if the
-    // estimate is refused.
-    ESP_LOGI(TAG,
-             "registered as PRIMARY dumper (bit period MEASURED on the burst; fallback: %u "
-             "values from %d to %d us; both polarities tried on every capture)",
-             (unsigned) vevor::PERIOD_CANDIDATE_COUNT,
-             (int) vevor::PERIOD_CANDIDATES[vevor::PERIOD_CANDIDATE_COUNT - 1],
-             (int) vevor::PERIOD_CANDIDATES[0]);
+    this->radio_->register_listener(this);
+    ESP_LOGI(TAG, "Vevor 7-in-1 CC1101 packet listener registered (FIFO mode, 21 bytes)");
   }
-
-  void loop() override;
 
   void dump_config() override {
-    ESP_LOGCONFIG(TAG, "Vevor 7-in-1 frame extractor:");
-    ESP_LOGCONFIG(TAG, "  bit period: MEASURED on every burst (fallback: %u values from %d to %d us)",
-                  (unsigned) vevor::PERIOD_CANDIDATE_COUNT,
-                  (int) vevor::PERIOD_CANDIDATES[vevor::PERIOD_CANDIDATE_COUNT - 1],
-                  (int) vevor::PERIOD_CANDIDATES[0]);
-    ESP_LOGCONFIG(TAG, "  polarity: both tried on every capture");
-    ESP_LOGCONFIG(TAG, "  bounded repairs: 1 header bit, then 1 bit inserted in the payload "
-                       "(validated by checksum + counter + plausibility gate)");
-    ESP_LOGCONFIG(TAG, "  stitching: only if the capture is a PIECE of a burst "
-                       "(< %d pulses)", (int) vevor::MAX_FRAGMENT_TIMINGS);
-    ESP_LOGCONFIG(TAG, "  captures received: %u, frames extracted: %u, candidates rejected: %u, "
-                       "duplicates ignored: %u, repaired frames: %u (%u refused by the "
-                       "continuity guard)",
+    ESP_LOGCONFIG(TAG, "Vevor 7-in-1 Hardware Packet Listener:");
+    ESP_LOGCONFIG(TAG, "  Station ID filter: %u (0 = learn)", (unsigned) this->station_id_);
+    ESP_LOGCONFIG(TAG, "  Packets: %u, Decoded: %u, Rejected: %u, Duplicates: %u",
                   (unsigned) this->captures_, (unsigned) this->frames_,
-                  (unsigned) this->rejected_, (unsigned) this->duplicates_,
-                  (unsigned) this->repairs_, (unsigned) this->repairs_rejetees_);
+                  (unsigned) this->rejected_, (unsigned) this->duplicates_);
   }
 
-  // Deliberately PRIMARY: in `remote_base`, secondary dumpers are called only if NO primary dumper
-  // "succeeded" (RemoteReceiverBase::call_dumpers_), so as a secondary our extractor could never
-  // run depending on config; as primary it is called on every capture, unconditionally.
-  bool is_secondary() override { return false; }
-  bool dump(remote_base::RemoteReceiveData src) override;
-
-  // Triggers logging of the pulses of the NEXT capture (its first 64 durations), 24 captures in a
-  // row. Essential to analyse the real flow from outside: the API only delivers logs, and captures
-  // #1-#3 are already past when the API becomes reachable.
-  void request_raw_dump() {
-    this->dump_requested_ = true;
-    this->dump_restants_ = 24;
-  }
-  // Re-logs the effective `remote_receiver` configuration (filter, idle, RMT symbols, tolerance),
-  // once the API is reachable: we cannot verify from outside what the RMT really holds, since its
-  // `dump_config()` runs at boot, BEFORE the API accepts a connection.
-  void dump_receiver_config_();
+  void on_packet(const std::vector<uint8_t> &packet, float freq_offset, float rssi, uint8_t lqi) override;
 
   Trigger<std::vector<uint8_t>> *get_frame_trigger() { return &this->frame_trigger_; }
   uint32_t get_frames() const { return this->frames_; }
   uint32_t get_captures() const { return this->captures_; }
   uint32_t get_duplicates() const { return this->duplicates_; }
-  // Candidates seen in the stream (sync word found) but REFUSED by validation: checksum, counter,
-  // header. The real decoding-noise counter — distinct from "no capture", which means nothing
-  // reaches the chip.
+  // Candidates seen in the stream but REFUSED by validation: checksum, counter, header.
   uint32_t get_rejected() const { return this->rejected_; }
-  // Frames emitted after a bounded REPAIR (see vevor_protocol.h). Separate counter: a repaired
-  // frame is not worth a directly decoded one, and this number must be visible.
-  uint32_t get_repairs() const { return this->repairs_; }
-  uint32_t get_repairs_rejetees() const { return this->repairs_rejetees_; }
-  // Frames refused by the RAIN continuity check (physically impossible rise): the counter to watch
-  // for recurrence of the reception fault.
-  uint32_t get_rain_rejected() const { return this->rain_rejected_; }
-  // Re-arms triggered by the FAST criterion (captures too short to hold anything), as opposed to
-  // those triggered by a whole silent slot: telling them apart is what makes the fix measurable.
-  uint32_t get_rearms_surdite() const { return this->deaf_rearms_; }
 
   // Conform reception rate, in percent: the share of the station's EMISSIONS actually decoded
   // over the last RATE_WINDOW frames (NaN while there is not enough to measure). It relies on the
   // station's counter: it advances 39 units every 20 s (measured: 1 unit = 0.513 s) and NEVER
-  // skips a value — verified on 589 frames, including eight hours of reception outage. It is
-  // therefore the counter that says how many emissions were missed, not elapsed time, which
-  // assumes a perfect cadence.
+  // skips a value.
   float get_reception_rate() const;
   // The TWO TERMS of that ratio, exposed separately so a dashboard can VERIFY it
   // rather than only display it: `decoded` = frames decoded in the window (the ones that
@@ -187,17 +124,23 @@ class Vevor7in1 : public Component, public remote_base::RemoteReceiverDumperBase
   uint32_t get_window_emitted() const;
 
  protected:
-  // Stitches the end of the previous capture to the start of the current one, merging the two
-  // same-sign pulses at the seam (a cut in the middle of a pulse gives two half-pulses of the same
-  // sign: the "extra = -180 us" the reference firmware logs). Returns the usable length.
-  size_t build_stitched_(const std::vector<int32_t> &timings);
-
-  remote_receiver::RemoteReceiverComponent *receiver_{nullptr};
+  cc1101::CC1101Component *radio_{nullptr};
   Trigger<std::vector<uint8_t>> frame_trigger_;
-  // No bit-period setting here on purpose: the period is MEASURED on every burst
-  // (estimate_period_x10 in vevor_protocol.h), so a configured constant would be a knob nothing
-  // reads — and the value actually used is already logged for every frame.
+
+  // Station identity filter: 0 = learn (first valid frame adopted), any other pins the ID.
+  uint16_t station_id_{0};
+  bool foreign_id_warned_{false};
+
+  uint32_t captures_{0};
   uint32_t frames_{0};
+  uint32_t rejected_{0};
+  uint32_t duplicates_{0};
+
+  // Deduplication of double deliveries (see DUP_WINDOW_MS).
+  uint8_t last_frame_[vevor::FRAME_BYTES]{};
+  uint32_t last_frame_ms_{0};
+  bool has_last_frame_{false};
+
   // Sliding window of the reception rate: the station's counter and the arrival time of every
   // decoded frame. 30 frames = 10 minutes: enough to smooth, short enough to react.
   static constexpr size_t RATE_WINDOW = 30;
@@ -206,94 +149,8 @@ class Vevor7in1 : public Component, public remote_base::RemoteReceiverDumperBase
   size_t window_count_{0};
   size_t window_head_{0};
   void update_rate_window_(uint8_t counter);
-  // One single place computes the ratio; the three public accessors lean on it.
+  // One single place computes the ratio; the public accessors lean on it.
   void compute_rate_window_(uint32_t &decoded, uint32_t &emitted) const;
-  uint32_t captures_{0};
-  uint32_t rejected_{0};
-  uint32_t duplicates_{0};
-  // Frames emitted after a bounded repair, and those the continuity guard refused (see dump()).
-  // Deliberately separate: numbers of different quality.
-  uint32_t repairs_{0};
-  uint32_t repairs_rejetees_{0};
-  // Frames refused because rain rose by a physically impossible jump (see rain_plausible).
-  // Separate counter: a reception fault, not a protocol rejection.
-  uint32_t rain_rejected_{0};
-  // Frames refused because the temperature jumped further than the air can (see temp_plausible),
-  // plus the refused value and how many times in a row it has now been seen (the escape hatch).
-  uint32_t temp_rejected_{0};
-  float temp_refused_value_{0.0f};
-  uint32_t temp_same_refusals_{0};
-  // --- Silent captures: the FAST symptom of a chip that stopped delivering --------------------
-  // Measured on this hardware: a burst is 176-184 pulses, a FRAGMENT (the C3's RMT cuts a burst in
-  // two) is ~70-96, and a DEAF chip delivers 2-7. The threshold therefore separates a fragment
-  // (perfectly normal) from silence (nothing decodable is arriving). Counted in dump(), acted on by
-  // watch_radio_(), which re-arms the radio AT ONCE instead of waiting for a whole 20 s slot
-  // (two emissions at the station's real rate of one frame every 20 s).
-  uint32_t silent_captures_{0};
-  uint32_t pulse_threshold_{40};
-  uint32_t deaf_rearms_{0};
-  // A re-arm is a coin flip on the chip's ANALOG state (VCO/PLL calibration): measured 05/10/2026,
-  // five presses gave three cures, one two-minute deafness and one persistent degradation — with
-  // every register read back conforming. So every re-arm is VERIFIED: `rearm_attempts_` counts
-  // the outstanding attempt (0 = none), and it is cleared only by a capture carrying a full burst.
-  // Bounded at three tries, then the slow criterion and the restart take over.
-  uint8_t rearm_attempts_{0};
-  uint32_t slots_since_rearm_{0};
-  // Tracking for the heartbeat (see loop()).
-  uint32_t last_report_ms_{0};
-  uint32_t reported_captures_{0};
-  size_t last_pulse_count_{0};
-  size_t longest_capture_{0};
-  // Deduplication of double deliveries (see DUP_WINDOW_MS).
-  uint8_t last_frame_[vevor::FRAME_BYTES]{};
-  uint32_t last_frame_ms_{0};
-  bool has_last_frame_{false};
-  // True = log the pulses of the next capture (see request_raw_dump()).
-  bool dump_requested_{false};
-  // Number of captures left to log after the "Dump pulses" button.
-  uint16_t dump_restants_{0};
-  // True = the receiver configuration has already been re-logged (see dump_receiver_config_).
-  bool receiver_dumped_{false};
-  uint32_t heartbeats_{0};
-
-  // --- Reception watchdog (policy in code, never in the YAML; the design notes) ---
-  // One single copy of this logic: if you change it here, that is the change.
-  cc1101::CC1101Component *radio_{nullptr};
-  // Silent slots before a re-arm, and total silence before a restart: the only two settings
-  // exposed (`number` entities, number/ sub-platform).
-  uint32_t rearm_after_slots_{3};
-  // Backup restart for a receiver that keeps HEARING without decoding. Deliberately far from the
-  // 180 s of the deaf path: a masking burst lasts seconds to minutes, a broken chip lasts for ever.
-  // Compile-time on purpose — a safety net, not a tuning knob.
-  static constexpr uint32_t MASKED_BACKUP_RESTART_S = 1800;
-  uint32_t max_restart_delay_s_{180};
-  uint32_t silent_slots_{0};
-  // Consecutive slots whose capture was healthy yet produced no frame: the receiver hears, the band
-  // masks the station. Endured, not rebooted — see restart_justified() in vevor_protocol.h.
-  uint32_t masked_slots_{0};
-  uint32_t masked_restarts_{0};
-  uint32_t watchdog_frames_{0};
-  uint32_t rearms_{0};
-  uint32_t watchdog_reboots_{0};
-  ESPPreferenceObject pref_reboots_{};
-  void watch_radio_();
-
-  // --- Station identity filter -----------------------------------------------------------------
-  // 0 = learn: the FIRST valid frame's ID is adopted, then any OTHER ID is dropped (a neighbour's
-  // station on the same protocol). decoded_ and frames_ keep the two cases apart: a dropped frame
-  // still proves the RECEPTION works, so the watchdog must not fight it. Settable from Home
-  // Assistant (number entity) and re-learnable (button) without reflashing — the station's ID
-  // changes at every battery change.
-  uint16_t station_id_{0};
-  uint32_t decoded_{0};          // valid frames DECODED, before the filter: the watchdog criterion
-  uint32_t foreign_id_{0};     // valid frames dropped because they are not the adopted station
-  bool foreign_id_warned_{false};
-  // Last capture received: stored ONLY if it was a fragment (see dump()), so we only stitch a
-  // fragment to a fragment.
-  std::vector<int32_t> prev_fragment_;
-  std::vector<int32_t> stitched_;
-  // Working buffer for durations -> bits conversion (reused on every capture).
-  std::vector<uint8_t> bits_;
 };
 
 }  // namespace vevor_7in1

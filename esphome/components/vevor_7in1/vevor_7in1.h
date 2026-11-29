@@ -28,6 +28,7 @@
 #include "esphome/core/log.h"
 #include "esphome/core/application.h"
 #include "esphome/core/preferences.h"
+#include "esphome/core/version.h"
 #include "esphome/components/cc1101/cc1101.h"
 #include "esphome/components/remote_base/remote_base.h"
 #include "esphome/components/remote_receiver/remote_receiver.h"
@@ -93,7 +94,9 @@ class Vevor7in1 : public Component, public remote_base::RemoteReceiverDumperBase
       this->mark_failed();
       return;
     }
+#if ESPHOME_VERSION_CODE < VERSION_CODE(2026, 10, 0)
     this->receiver_->register_dumper(this);
+#endif
     this->bits_.resize(vevor::MAX_BITS);
     // Reception watchdog: the policy lives here (see watch_radio_()), never in the YAML.
     // The 20 s slot is the station's transmission period.

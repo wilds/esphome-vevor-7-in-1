@@ -66,6 +66,10 @@ async def to_code(config):
     receiver = await cg.get_variable(config[CONF_RECEIVER_ID])
     cg.add(var.set_receiver(receiver))
 
+    # ESPHome 2026.10.0+ sizes receiver dumper slots from codegen via remote_base.add_dumper.
+    if hasattr(remote_base, "add_dumper"):
+        remote_base.add_dumper(receiver, var)
+
     if CONF_RADIO_ID in config:
         radio = await cg.get_variable(config[CONF_RADIO_ID])
         cg.add(var.set_radio(radio))
